@@ -2024,12 +2024,18 @@ def effective_ignore_before_ts(token: Dict[str, Any]) -> int:
 
 def anti_spam_limit(level: str) -> Tuple[int,int]:
     # returns (max_msgs_per_window, window_sec)
+    # NOTE: Previous defaults (MED=8/30s, HIGH=4/30s) were far too aggressive for
+    # active TON tokens and silently dropped real buys during pump windows. The new
+    # caps are high enough to never throttle a normal token while still protecting
+    # against runaway spam loops. Set ANTI_SPAM_DISABLE=1 to bypass entirely.
     lvl = (level or "MED").upper()
     if lvl == "LOW":
         return (9999, BURST_WINDOW_SEC)
     if lvl == "HIGH":
-        return (4, BURST_WINDOW_SEC)
-    return (8, BURST_WINDOW_SEC)
+        return (15, BURST_WINDOW_SEC)
+    return (60, BURST_WINDOW_SEC)
+
+ANTI_SPAM_DISABLE = str(os.getenv("ANTI_SPAM_DISABLE", "0")).strip().lower() in ("1","true","yes","on")
 
 # -------------------- TONAPI --------------------
 def tonapi_headers() -> Dict[str, str]:
@@ -4844,7 +4850,8 @@ async def poll_once(app: Application):
                                     dedupe_key = ('tx:' + _normalize_tx_hash_to_hex(txh)) if txh else ('ston-event:' + str(pool) + ':' + str(ev.get('event_id') or ev.get('id') or ''))
                                     if not dedupe_ok(chat_id, dedupe_key):
                                         continue
-                                    if settings.get('burst_mode', True) and burst['count'] >= max_msgs:
+                                    if (not ANTI_SPAM_DISABLE) and settings.get('burst_mode', True) and burst['count'] >= max_msgs:
+                                        log.warning("anti-spam throttle dropped buy chat=%s token=%s (cap=%d/%ds; raise anti_spam to LOW or set ANTI_SPAM_DISABLE=1)", chat_id, (token.get('symbol') or token.get('name') or 'TOKEN'), max_msgs, window)
                                         continue
                                     burst['count'] += 1
                                     await post_buy(app, chat_id, token, {'tx': txh, 'buyer': b.get('buyer'), 'ton': ton_amt, 'token_amount': token_amt}, source='STON.fi v2')
@@ -4909,7 +4916,8 @@ async def poll_once(app: Application):
                     dedupe_key = f"ston:{pool}:{tx}"
                     if not dedupe_ok(chat_id, dedupe_key):
                         continue
-                    if settings.get("burst_mode", True) and burst["count"] >= max_msgs:
+                    if (not ANTI_SPAM_DISABLE) and settings.get("burst_mode", True) and burst["count"] >= max_msgs:
+                        log.warning("anti-spam throttle dropped buy chat=%s token=%s (cap=%d/%ds; raise anti_spam to LOW or set ANTI_SPAM_DISABLE=1)", chat_id, (token.get('symbol') or token.get('name') or 'TOKEN'), max_msgs, window)
                         continue
                     burst["count"] += 1
                     await post_buy(app, chat_id, token, {"tx": tx, "buyer": maker, "ton": ton_spent, "token_amount": token_received}, source="STON.fi")
@@ -4958,7 +4966,8 @@ async def poll_once(app: Application):
                                 dedupe_key = f"ston:{pool}:{txh}"
                                 if not dedupe_ok(chat_id, dedupe_key):
                                     continue
-                                if settings.get("burst_mode", True) and burst["count"] >= max_msgs:
+                                if (not ANTI_SPAM_DISABLE) and settings.get("burst_mode", True) and burst["count"] >= max_msgs:
+                                    log.warning("anti-spam throttle dropped buy chat=%s token=%s (cap=%d/%ds; raise anti_spam to LOW or set ANTI_SPAM_DISABLE=1)", chat_id, (token.get('symbol') or token.get('name') or 'TOKEN'), max_msgs, window)
                                     continue
                                 burst["count"] += 1
                                 await post_buy(app, chat_id, token, {"tx": txh, "buyer": buyer, "ton": ton_spent, "token_amount": token_amt}, source="STON.fi v2")
@@ -5110,7 +5119,8 @@ async def poll_once(app: Application):
                     dedupe_key = f"tx:{txh}" if txh else f"dedust:{pool}:{b.get('tx')}"
                     if not dedupe_ok(chat_id, dedupe_key):
                         continue
-                    if settings.get("burst_mode", True) and burst["count"] >= max_msgs:
+                    if (not ANTI_SPAM_DISABLE) and settings.get("burst_mode", True) and burst["count"] >= max_msgs:
+                        log.warning("anti-spam throttle dropped buy chat=%s token=%s (cap=%d/%ds; raise anti_spam to LOW or set ANTI_SPAM_DISABLE=1)", chat_id, (token.get('symbol') or token.get('name') or 'TOKEN'), max_msgs, window)
                         continue
                     burst["count"] += 1
 
@@ -5192,7 +5202,8 @@ async def poll_once(app: Application):
                                         dedupe_key = ('tx:' + txh) if txh else ('dedust:' + str(pool) + ':' + str(b.get('tx')))
                                         if not dedupe_ok(chat_id, dedupe_key):
                                             continue
-                                        if settings.get('burst_mode', True) and burst['count'] >= max_msgs:
+                                        if (not ANTI_SPAM_DISABLE) and settings.get('burst_mode', True) and burst['count'] >= max_msgs:
+                                            log.warning("anti-spam throttle dropped buy chat=%s token=%s (cap=%d/%ds; raise anti_spam to LOW or set ANTI_SPAM_DISABLE=1)", chat_id, (token.get('symbol') or token.get('name') or 'TOKEN'), max_msgs, window)
                                             continue
                                         burst['count'] += 1
                                         await post_buy(app, chat_id, token, {
@@ -5295,7 +5306,8 @@ async def poll_once(app: Application):
                                 dedupe_key = ('tx:' + txh) if txh else ('blum:' + str(token.get("address")) + ':' + str(b.get("event_id") or b.get("tx") or ''))
                                 if not dedupe_ok(chat_id, dedupe_key):
                                     continue
-                                if settings.get("burst_mode", True) and burst["count"] >= max_msgs:
+                                if (not ANTI_SPAM_DISABLE) and settings.get("burst_mode", True) and burst["count"] >= max_msgs:
+                                    log.warning("anti-spam throttle dropped buy chat=%s token=%s (cap=%d/%ds; raise anti_spam to LOW or set ANTI_SPAM_DISABLE=1)", chat_id, (token.get('symbol') or token.get('name') or 'TOKEN'), max_msgs, window)
                                     continue
                                 burst["count"] += 1
                                 await post_buy(app, chat_id, token, {
@@ -5379,7 +5391,8 @@ async def poll_once(app: Application):
                             dedupe_key = ('tx:' + txh) if txh else ('blumtx:' + str(token.get("address")) + ':' + str(txo.get("lt") or ''))
                             if not dedupe_ok(chat_id, dedupe_key):
                                 continue
-                            if settings.get("burst_mode", True) and burst["count"] >= max_msgs:
+                            if (not ANTI_SPAM_DISABLE) and settings.get("burst_mode", True) and burst["count"] >= max_msgs:
+                                log.warning("anti-spam throttle dropped buy chat=%s token=%s (cap=%d/%ds; raise anti_spam to LOW or set ANTI_SPAM_DISABLE=1)", chat_id, (token.get('symbol') or token.get('name') or 'TOKEN'), max_msgs, window)
                                 continue
                             burst["count"] += 1
                             await post_buy(app, chat_id, token, {
