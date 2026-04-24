@@ -28,8 +28,8 @@ POLL_INTERVAL = max(0.20, float(os.getenv("POLL_INTERVAL", "0.35")))
 TONAPI_TIMEOUT = max(3.0, float(os.getenv("TONAPI_TIMEOUT", "8")))
 STON_TX_FALLBACK = str(os.getenv("STON_TX_FALLBACK", "0")).strip().lower() in ("1","true","yes","on")
 BURST_WINDOW_SEC = int(os.getenv("BURST_WINDOW_SEC", "30"))
-OLD_BUY_MAX_AGE_SEC = max(120, int(float(os.getenv("OLD_BUY_MAX_AGE_SEC", "600"))))
-STARTUP_HISTORY_GRACE_SEC = max(0, int(float(os.getenv("STARTUP_HISTORY_GRACE_SEC", "120"))))
+OLD_BUY_MAX_AGE_SEC = max(120, int(float(os.getenv("OLD_BUY_MAX_AGE_SEC", "1800"))))
+STARTUP_HISTORY_GRACE_SEC = max(0, int(float(os.getenv("STARTUP_HISTORY_GRACE_SEC", "0"))))
 PROCESS_START_TS = int(time.time())
 DTRADE_REF = os.getenv("DTRADE_REF", "https://t.me/dtrade?start=11TYq7LInG").strip()
 TRENDING_URL = os.getenv("TRENDING_URL", "https://t.me/KYRONTrending").strip()
@@ -4967,7 +4967,7 @@ async def poll_once(app: Application):
                         log.debug("STON v2 fallback err chat=%s %s", chat_id, _e)
                 save_groups()
             except Exception as e:
-                log.debug("STON poll err chat=%s %s", chat_id, e)
+                log.warning("STON poll err chat=%s %s", chat_id, e)
 
         # DeDust (DeDust API trades)
         if settings.get("enable_dedust", True) and token.get("dedust_pool"):
@@ -5214,7 +5214,7 @@ async def poll_once(app: Application):
 
                 save_groups()
             except Exception as e:
-                log.debug("DeDust poll err chat=%s %s", chat_id, e)
+                log.warning("DeDust poll err chat=%s %s", chat_id, e)
 
 
 
@@ -5406,7 +5406,7 @@ async def poll_once(app: Application):
 
                 save_groups()
             except Exception as e:
-                log.debug("Blum poll err chat=%s %s", chat_id, e)
+                log.warning("Blum poll err chat=%s %s", chat_id, e)
 
     # save seen occasionally
     save_seen()
@@ -5419,6 +5419,9 @@ async def post_buy(app: Application, chat_id: int, token: Dict[str, Any], b: Dic
     ton_amt = float(b.get("ton") or 0.0)
     tok_amt = b.get("token_amount")
     tok_symbol = b.get("token_symbol") or sym or ""
+
+    log.info("post_buy: chat=%s token=%s source=%s ton=%.4f tx=%s",
+             chat_id, title, source, ton_amt, str(b.get("tx") or "")[:16])
 
     # Record for Top-10 leaderboard (rolling window)
     try:
@@ -6134,12 +6137,26 @@ async def post_buy(app: Application, chat_id: int, token: Dict[str, Any], b: Dic
             pass
 
 async def tracker_loop(app: Application):
+    cycle_n = 0
+    last_summary = 0
     while True:
         cycle_started = time.monotonic()
         try:
             await poll_once(app)
         except Exception as e:
             log.exception("tracker loop error: %s", e)
+        cycle_n += 1
+        # Heartbeat at INFO level once a minute so the user can see the loop is alive
+        # without flipping LOG_LEVEL to DEBUG. Reports how many tokens are being polled.
+        now_t = int(time.time())
+        if now_t - last_summary >= 60:
+            try:
+                n_groups = sum(1 for g in (GROUPS or {}).values() if isinstance(g, dict) and isinstance(g.get("token"), dict))
+                n_global = sum(1 for t in (GLOBAL_TOKENS or {}).values() if isinstance(t, dict))
+                log.info("tracker heartbeat: cycles=%d groups_with_token=%d global_tokens=%d", cycle_n, n_groups, n_global)
+            except Exception:
+                pass
+            last_summary = now_t
         elapsed = time.monotonic() - cycle_started
         await asyncio.sleep(max(0.05, POLL_INTERVAL - elapsed))
 
@@ -6508,6 +6525,14 @@ def main():
     import threading
     threading.Thread(target=run_flask, daemon=True).start()
 
+    try:
+        n_groups0 = sum(1 for g in (GROUPS or {}).values() if isinstance(g, dict) and isinstance(g.get("token"), dict))
+        n_global0 = sum(1 for t in (GLOBAL_TOKENS or {}).values() if isinstance(t, dict))
+        log.info("Loaded state: groups_with_token=%d global_tokens=%d data_dir=%s", n_groups0, n_global0, DATA_DIR or "(cwd)")
+        if n_groups0 == 0 and n_global0 == 0:
+            log.warning("No tokens are configured. The bot will not post any buys until a token is added via /addtoken in a group, or via the owner /addtoken global flow.")
+    except Exception:
+        pass
     log.info("KYRON Public BuyBot starting...")
     # If you accidentally deploy 2 instances, Telegram will throw Conflict (two getUpdates loops).
     # We retry instead of crashing the container.
