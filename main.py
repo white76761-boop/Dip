@@ -4917,7 +4917,10 @@ async def poll_once(app: Application):
 
                 # Raw pool-tx fallback is slower and can misclassify edge-case sells on some STON pools
                 # (for example CUPRUM-style reversed action payloads). Keep it opt-in only.
-                if (not posted_any) and STON_TX_FALLBACK:
+                # When enabled, always run it -- gating on `not posted_any` previously caused us to
+                # drop additional buys whenever the export feed delivered even a single one.
+                # dedupe_ok() prevents double-posting.
+                if STON_TX_FALLBACK:
                     try:
                         txs = await _to_thread(tonapi_account_transactions, pool, 10)
                         # process oldest -> newest
@@ -5018,12 +5021,17 @@ async def poll_once(app: Application):
                         auth_ts = int(pool_tx_utime_by_hash.get(txh_raw) or 0)
                     if (not auth_ts) and lt_lookup:
                         auth_ts = int(pool_tx_utime_by_lt.get(lt_lookup) or 0)
-                    # Do not trust DeDust /trades timestamps by themselves for replay protection.
-                    # If we cannot map a trade to a real on-chain utime from TonAPI, skip it here;
-                    # TonAPI events fallback below will still catch fresh swaps.
-                    if auth_ts <= 0:
+                    # Prefer the on-chain utime from TonAPI when we can find it (more accurate
+                    # for replay protection). Otherwise fall back to the trade's own timestamp --
+                    # the TonAPI tx window only covers the most recent ~120 txs, so on busy pools
+                    # we would otherwise drop every trade older than that. is_stale_buy_ts and
+                    # ignore_before still gate stale history below, and dedupe_ok() prevents
+                    # double-posting against the events fallback.
+                    if auth_ts > 0:
+                        ts_i = auth_ts
+                    elif ts_i <= 0:
+                        # No usable timestamp at all; skip to avoid replay risk.
                         continue
-                    ts_i = auth_ts
                     # lt/trade_id (prefer numeric)
                     lt_raw = (tr.get("lt") or b.get("trade_id") or tr.get("id") or "")
                     try:
@@ -5129,8 +5137,12 @@ async def poll_once(app: Application):
                 if max_seen_ts:
                     token["last_dedust_ts"] = int(max_seen_ts)
 
-                                # TonAPI events fallback (covers DeDust pools where /trades is empty or lagging)
-                if not posted_any:
+                # TonAPI events fallback (covers DeDust pools where /trades is empty or lagging).
+                # Always run -- /trades and /events frequently surface different swaps, especially on
+                # newer pools and DeDust v3. dedupe_ok() prevents double-posting, so it is safe to
+                # always check both paths every cycle. Previously this was gated on `not posted_any`,
+                # which silently dropped newer buys whenever /trades returned even a single old one.
+                if True:
                     try:
                         # Use full /events (subject_only=false) because subject_only can omit
                         # TonTransfer details needed to calculate TON spent on some DeDust v3 swaps.
