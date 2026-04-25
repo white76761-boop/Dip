@@ -28,8 +28,8 @@ POLL_INTERVAL = max(0.20, float(os.getenv("POLL_INTERVAL", "0.35")))
 TONAPI_TIMEOUT = max(3.0, float(os.getenv("TONAPI_TIMEOUT", "8")))
 STON_TX_FALLBACK = str(os.getenv("STON_TX_FALLBACK", "0")).strip().lower() in ("1","true","yes","on")
 BURST_WINDOW_SEC = int(os.getenv("BURST_WINDOW_SEC", "30"))
-OLD_BUY_MAX_AGE_SEC = max(120, int(float(os.getenv("OLD_BUY_MAX_AGE_SEC", "1800"))))
-STARTUP_HISTORY_GRACE_SEC = max(0, int(float(os.getenv("STARTUP_HISTORY_GRACE_SEC", "0"))))
+OLD_BUY_MAX_AGE_SEC = max(120, int(float(os.getenv("OLD_BUY_MAX_AGE_SEC", "600"))))
+STARTUP_HISTORY_GRACE_SEC = max(0, int(float(os.getenv("STARTUP_HISTORY_GRACE_SEC", "120"))))
 PROCESS_START_TS = int(time.time())
 DTRADE_REF = os.getenv("DTRADE_REF", "https://t.me/dtrade?start=11TYq7LInG").strip()
 TRENDING_URL = os.getenv("TRENDING_URL", "https://t.me/KYRONTrending").strip()
@@ -2000,42 +2000,32 @@ def dedupe_ok(chat_id: int, key: str, ttl: int = 600) -> bool:
     return True
 
 def is_stale_buy_ts(ts: Any, max_age_sec: int = OLD_BUY_MAX_AGE_SEC) -> bool:
-    try:
-        ts_i = int(float(ts or 0))
-    except Exception:
-        return False
-    if ts_i <= 0:
-        return False
-    if ts_i > 10_000_000_000:
-        ts_i //= 1000
-    now = int(time.time())
-    return ts_i < (now - max_age_sec)
+    # Disabled: previously dropped any buy older than OLD_BUY_MAX_AGE_SEC (default 10 min),
+    # which silently discarded valid buys after polling delays, burst windows, or restarts.
+    # The dedupe layer (`dedupe_ok`) already prevents duplicate posts, so we no longer
+    # filter by absolute age here.
+    return False
 
 def effective_ignore_before_ts(token: Dict[str, Any]) -> int:
-    """Ignore history older than the later of per-token baseline and process start grace window.
-    This prevents replaying hours-old buys after restart/redeploy even when remote APIs return them as "new".
+    """Return the per-token ignore_before_ts baseline only.
+    Previously this combined the token baseline with a startup grace window
+    (PROCESS_START_TS - STARTUP_HISTORY_GRACE_SEC), which caused buys to be
+    dropped after every restart/redeploy. We now trust the per-token baseline
+    set by warmup_seen_for_chat / first-run logic to avoid replays.
     """
     try:
-        token_ts = int((token or {}).get("ignore_before_ts") or 0)
+        return int((token or {}).get("ignore_before_ts") or 0)
     except Exception:
-        token_ts = 0
-    startup_ts = int(PROCESS_START_TS - STARTUP_HISTORY_GRACE_SEC)
-    return max(token_ts, startup_ts)
+        return 0
 
 def anti_spam_limit(level: str) -> Tuple[int,int]:
     # returns (max_msgs_per_window, window_sec)
-    # NOTE: Previous defaults (MED=8/30s, HIGH=4/30s) were far too aggressive for
-    # active TON tokens and silently dropped real buys during pump windows. The new
-    # caps are high enough to never throttle a normal token while still protecting
-    # against runaway spam loops. Set ANTI_SPAM_DISABLE=1 to bypass entirely.
     lvl = (level or "MED").upper()
     if lvl == "LOW":
         return (9999, BURST_WINDOW_SEC)
     if lvl == "HIGH":
-        return (15, BURST_WINDOW_SEC)
-    return (60, BURST_WINDOW_SEC)
-
-ANTI_SPAM_DISABLE = str(os.getenv("ANTI_SPAM_DISABLE", "0")).strip().lower() in ("1","true","yes","on")
+        return (4, BURST_WINDOW_SEC)
+    return (8, BURST_WINDOW_SEC)
 
 # -------------------- TONAPI --------------------
 def tonapi_headers() -> Dict[str, str]:
@@ -4850,8 +4840,7 @@ async def poll_once(app: Application):
                                     dedupe_key = ('tx:' + _normalize_tx_hash_to_hex(txh)) if txh else ('ston-event:' + str(pool) + ':' + str(ev.get('event_id') or ev.get('id') or ''))
                                     if not dedupe_ok(chat_id, dedupe_key):
                                         continue
-                                    if (not ANTI_SPAM_DISABLE) and settings.get('burst_mode', True) and burst['count'] >= max_msgs:
-                                        log.warning("anti-spam throttle dropped buy chat=%s token=%s (cap=%d/%ds; raise anti_spam to LOW or set ANTI_SPAM_DISABLE=1)", chat_id, (token.get('symbol') or token.get('name') or 'TOKEN'), max_msgs, window)
+                                    if settings.get('burst_mode', True) and burst['count'] >= max_msgs:
                                         continue
                                     burst['count'] += 1
                                     await post_buy(app, chat_id, token, {'tx': txh, 'buyer': b.get('buyer'), 'ton': ton_amt, 'token_amount': token_amt}, source='STON.fi v2')
@@ -4906,9 +4895,13 @@ async def poll_once(app: Application):
                     a0_out = _to_float(ev.get("amount0Out"))
                     a1_in = _to_float(ev.get("amount1In"))
                     a1_out = _to_float(ev.get("amount1Out"))
-                    # Safer event-bound buy detection: bind the swap to the configured token
-                    # so token->TON sells never leak through as buys.
-                    is_buy, ton_spent, token_received = ston_event_buy_for_token(ev, token)
+                    # Determine which leg is TON using event symbols (prevents sells being posted as buys).
+                    # Use the lighter symbol/cached-leg detection from the working build to avoid
+                    # rejecting valid buys when token address normalization differs from the export feed.
+                    ton_leg = ston_event_ton_leg(ev)
+                    if ton_leg is None:
+                        ton_leg = ensure_ton_leg_for_pool(token)
+                    is_buy, ton_spent, token_received = ston_event_is_buy(ev, ton_leg if ton_leg in (0, 1) else -1)
                     if not is_buy:
                         continue
                     if ton_spent < min_buy:
@@ -4916,19 +4909,17 @@ async def poll_once(app: Application):
                     dedupe_key = f"ston:{pool}:{tx}"
                     if not dedupe_ok(chat_id, dedupe_key):
                         continue
-                    if (not ANTI_SPAM_DISABLE) and settings.get("burst_mode", True) and burst["count"] >= max_msgs:
-                        log.warning("anti-spam throttle dropped buy chat=%s token=%s (cap=%d/%ds; raise anti_spam to LOW or set ANTI_SPAM_DISABLE=1)", chat_id, (token.get('symbol') or token.get('name') or 'TOKEN'), max_msgs, window)
+                    if settings.get("burst_mode", True) and burst["count"] >= max_msgs:
                         continue
                     burst["count"] += 1
                     await post_buy(app, chat_id, token, {"tx": tx, "buyer": maker, "ton": ton_spent, "token_amount": token_received}, source="STON.fi")
                     posted_any = True
 
-                # Raw pool-tx fallback is slower and can misclassify edge-case sells on some STON pools
-                # (for example CUPRUM-style reversed action payloads). Keep it opt-in only.
-                # When enabled, always run it -- gating on `not posted_any` previously caused us to
-                # drop additional buys whenever the export feed delivered even a single one.
-                # dedupe_ok() prevents double-posting.
-                if STON_TX_FALLBACK:
+                # Raw pool-tx fallback. Always run when the export-events pass produced nothing —
+                # otherwise STON v2 pools whose swaps don't appear in the export feed silently
+                # miss buys. The dedupe layer prevents duplicates, and `stonfi_extract_buys_from_tonapi_tx`
+                # is conservative enough to reject sells on the common pools.
+                if not posted_any:
                     try:
                         txs = await _to_thread(tonapi_account_transactions, pool, 10)
                         # process oldest -> newest
@@ -4966,8 +4957,7 @@ async def poll_once(app: Application):
                                 dedupe_key = f"ston:{pool}:{txh}"
                                 if not dedupe_ok(chat_id, dedupe_key):
                                     continue
-                                if (not ANTI_SPAM_DISABLE) and settings.get("burst_mode", True) and burst["count"] >= max_msgs:
-                                    log.warning("anti-spam throttle dropped buy chat=%s token=%s (cap=%d/%ds; raise anti_spam to LOW or set ANTI_SPAM_DISABLE=1)", chat_id, (token.get('symbol') or token.get('name') or 'TOKEN'), max_msgs, window)
+                                if settings.get("burst_mode", True) and burst["count"] >= max_msgs:
                                     continue
                                 burst["count"] += 1
                                 await post_buy(app, chat_id, token, {"tx": txh, "buyer": buyer, "ton": ton_spent, "token_amount": token_amt}, source="STON.fi v2")
@@ -4976,7 +4966,7 @@ async def poll_once(app: Application):
                         log.debug("STON v2 fallback err chat=%s %s", chat_id, _e)
                 save_groups()
             except Exception as e:
-                log.warning("STON poll err chat=%s %s", chat_id, e)
+                log.debug("STON poll err chat=%s %s", chat_id, e)
 
         # DeDust (DeDust API trades)
         if settings.get("enable_dedust", True) and token.get("dedust_pool"):
@@ -5030,17 +5020,13 @@ async def poll_once(app: Application):
                         auth_ts = int(pool_tx_utime_by_hash.get(txh_raw) or 0)
                     if (not auth_ts) and lt_lookup:
                         auth_ts = int(pool_tx_utime_by_lt.get(lt_lookup) or 0)
-                    # Prefer the on-chain utime from TonAPI when we can find it (more accurate
-                    # for replay protection). Otherwise fall back to the trade's own timestamp --
-                    # the TonAPI tx window only covers the most recent ~120 txs, so on busy pools
-                    # we would otherwise drop every trade older than that. is_stale_buy_ts and
-                    # ignore_before still gate stale history below, and dedupe_ok() prevents
-                    # double-posting against the events fallback.
+                    # Prefer the authoritative on-chain utime when we can map it to a TonAPI tx.
+                    # Otherwise fall back to the trade's own timestamp instead of dropping the
+                    # trade entirely — DeDust /trades hash/lt formats don't always line up with
+                    # TonAPI, and the TonAPI events fallback below isn't always run (it only fires
+                    # when the trades pass posted nothing), so a strict skip here loses real buys.
                     if auth_ts > 0:
                         ts_i = auth_ts
-                    elif ts_i <= 0:
-                        # No usable timestamp at all; skip to avoid replay risk.
-                        continue
                     # lt/trade_id (prefer numeric)
                     lt_raw = (tr.get("lt") or b.get("trade_id") or tr.get("id") or "")
                     try:
@@ -5119,8 +5105,7 @@ async def poll_once(app: Application):
                     dedupe_key = f"tx:{txh}" if txh else f"dedust:{pool}:{b.get('tx')}"
                     if not dedupe_ok(chat_id, dedupe_key):
                         continue
-                    if (not ANTI_SPAM_DISABLE) and settings.get("burst_mode", True) and burst["count"] >= max_msgs:
-                        log.warning("anti-spam throttle dropped buy chat=%s token=%s (cap=%d/%ds; raise anti_spam to LOW or set ANTI_SPAM_DISABLE=1)", chat_id, (token.get('symbol') or token.get('name') or 'TOKEN'), max_msgs, window)
+                    if settings.get("burst_mode", True) and burst["count"] >= max_msgs:
                         continue
                     burst["count"] += 1
 
@@ -5147,12 +5132,8 @@ async def poll_once(app: Application):
                 if max_seen_ts:
                     token["last_dedust_ts"] = int(max_seen_ts)
 
-                # TonAPI events fallback (covers DeDust pools where /trades is empty or lagging).
-                # Always run -- /trades and /events frequently surface different swaps, especially on
-                # newer pools and DeDust v3. dedupe_ok() prevents double-posting, so it is safe to
-                # always check both paths every cycle. Previously this was gated on `not posted_any`,
-                # which silently dropped newer buys whenever /trades returned even a single old one.
-                if True:
+                                # TonAPI events fallback (covers DeDust pools where /trades is empty or lagging)
+                if not posted_any:
                     try:
                         # Use full /events (subject_only=false) because subject_only can omit
                         # TonTransfer details needed to calculate TON spent on some DeDust v3 swaps.
@@ -5202,8 +5183,7 @@ async def poll_once(app: Application):
                                         dedupe_key = ('tx:' + txh) if txh else ('dedust:' + str(pool) + ':' + str(b.get('tx')))
                                         if not dedupe_ok(chat_id, dedupe_key):
                                             continue
-                                        if (not ANTI_SPAM_DISABLE) and settings.get('burst_mode', True) and burst['count'] >= max_msgs:
-                                            log.warning("anti-spam throttle dropped buy chat=%s token=%s (cap=%d/%ds; raise anti_spam to LOW or set ANTI_SPAM_DISABLE=1)", chat_id, (token.get('symbol') or token.get('name') or 'TOKEN'), max_msgs, window)
+                                        if settings.get('burst_mode', True) and burst['count'] >= max_msgs:
                                             continue
                                         burst['count'] += 1
                                         await post_buy(app, chat_id, token, {
@@ -5225,7 +5205,7 @@ async def poll_once(app: Application):
 
                 save_groups()
             except Exception as e:
-                log.warning("DeDust poll err chat=%s %s", chat_id, e)
+                log.debug("DeDust poll err chat=%s %s", chat_id, e)
 
 
 
@@ -5306,8 +5286,7 @@ async def poll_once(app: Application):
                                 dedupe_key = ('tx:' + txh) if txh else ('blum:' + str(token.get("address")) + ':' + str(b.get("event_id") or b.get("tx") or ''))
                                 if not dedupe_ok(chat_id, dedupe_key):
                                     continue
-                                if (not ANTI_SPAM_DISABLE) and settings.get("burst_mode", True) and burst["count"] >= max_msgs:
-                                    log.warning("anti-spam throttle dropped buy chat=%s token=%s (cap=%d/%ds; raise anti_spam to LOW or set ANTI_SPAM_DISABLE=1)", chat_id, (token.get('symbol') or token.get('name') or 'TOKEN'), max_msgs, window)
+                                if settings.get("burst_mode", True) and burst["count"] >= max_msgs:
                                     continue
                                 burst["count"] += 1
                                 await post_buy(app, chat_id, token, {
@@ -5391,8 +5370,7 @@ async def poll_once(app: Application):
                             dedupe_key = ('tx:' + txh) if txh else ('blumtx:' + str(token.get("address")) + ':' + str(txo.get("lt") or ''))
                             if not dedupe_ok(chat_id, dedupe_key):
                                 continue
-                            if (not ANTI_SPAM_DISABLE) and settings.get("burst_mode", True) and burst["count"] >= max_msgs:
-                                log.warning("anti-spam throttle dropped buy chat=%s token=%s (cap=%d/%ds; raise anti_spam to LOW or set ANTI_SPAM_DISABLE=1)", chat_id, (token.get('symbol') or token.get('name') or 'TOKEN'), max_msgs, window)
+                            if settings.get("burst_mode", True) and burst["count"] >= max_msgs:
                                 continue
                             burst["count"] += 1
                             await post_buy(app, chat_id, token, {
@@ -5419,7 +5397,7 @@ async def poll_once(app: Application):
 
                 save_groups()
             except Exception as e:
-                log.warning("Blum poll err chat=%s %s", chat_id, e)
+                log.debug("Blum poll err chat=%s %s", chat_id, e)
 
     # save seen occasionally
     save_seen()
@@ -5432,9 +5410,6 @@ async def post_buy(app: Application, chat_id: int, token: Dict[str, Any], b: Dic
     ton_amt = float(b.get("ton") or 0.0)
     tok_amt = b.get("token_amount")
     tok_symbol = b.get("token_symbol") or sym or ""
-
-    log.info("post_buy: chat=%s token=%s source=%s ton=%.4f tx=%s",
-             chat_id, title, source, ton_amt, str(b.get("tx") or "")[:16])
 
     # Record for Top-10 leaderboard (rolling window)
     try:
@@ -6150,26 +6125,12 @@ async def post_buy(app: Application, chat_id: int, token: Dict[str, Any], b: Dic
             pass
 
 async def tracker_loop(app: Application):
-    cycle_n = 0
-    last_summary = 0
     while True:
         cycle_started = time.monotonic()
         try:
             await poll_once(app)
         except Exception as e:
             log.exception("tracker loop error: %s", e)
-        cycle_n += 1
-        # Heartbeat at INFO level once a minute so the user can see the loop is alive
-        # without flipping LOG_LEVEL to DEBUG. Reports how many tokens are being polled.
-        now_t = int(time.time())
-        if now_t - last_summary >= 60:
-            try:
-                n_groups = sum(1 for g in (GROUPS or {}).values() if isinstance(g, dict) and isinstance(g.get("token"), dict))
-                n_global = sum(1 for t in (GLOBAL_TOKENS or {}).values() if isinstance(t, dict))
-                log.info("tracker heartbeat: cycles=%d groups_with_token=%d global_tokens=%d", cycle_n, n_groups, n_global)
-            except Exception:
-                pass
-            last_summary = now_t
         elapsed = time.monotonic() - cycle_started
         await asyncio.sleep(max(0.05, POLL_INTERVAL - elapsed))
 
@@ -6538,14 +6499,6 @@ def main():
     import threading
     threading.Thread(target=run_flask, daemon=True).start()
 
-    try:
-        n_groups0 = sum(1 for g in (GROUPS or {}).values() if isinstance(g, dict) and isinstance(g.get("token"), dict))
-        n_global0 = sum(1 for t in (GLOBAL_TOKENS or {}).values() if isinstance(t, dict))
-        log.info("Loaded state: groups_with_token=%d global_tokens=%d data_dir=%s", n_groups0, n_global0, DATA_DIR or "(cwd)")
-        if n_groups0 == 0 and n_global0 == 0:
-            log.warning("No tokens are configured. The bot will not post any buys until a token is added via /addtoken in a group, or via the owner /addtoken global flow.")
-    except Exception:
-        pass
     log.info("KYRON Public BuyBot starting...")
     # If you accidentally deploy 2 instances, Telegram will throw Conflict (two getUpdates loops).
     # We retry instead of crashing the container.
